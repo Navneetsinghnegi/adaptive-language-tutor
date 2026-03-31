@@ -23,8 +23,7 @@ ARCHITECTURE.md
 START_HERE.md
 CONTRIBUTING.md
 
-# Any other markdowns you don’t want
-*.md
+
 
 # Optional: ignore specific folders if needed
 scripts/
