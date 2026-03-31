@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.env
+dist/
+*.log
+htmlcov/
+.coverage
+data/
+
+# Node
+node_modules/
+frontend/dist/
+.DS_Store
+
+# Docker
+*.env.local
+
+# Docs / unwanted files
+ARCHITECTURE.md
+START_HERE.md
+CONTRIBUTING.md
+
+# Any other markdowns you don’t want
+*.md
+
+# Optional: ignore specific folders if needed
+scripts/
+docker/
+
+# Example env/template files (if not needed)
+.env.example

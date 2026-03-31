@@ -1,0 +1,205 @@
+name: CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+env:
+  PYTHON_VERSION: "3.11"
+  NODE_VERSION: "20"
+
+jobs:
+
+  # ── Backend: lint + type-check + test ────────────────────────────────────────
+  backend:
+    name: Backend tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install dependencies
+        working-directory: backend
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+          # Install spaCy model for grammar agent
+          python -m spacy download es_core_news_sm --quiet || true
+
+      - name: Lint with ruff
+        working-directory: backend
+        run: ruff check . --output-format=github
+
+      - name: Type-check with mypy
+        working-directory: backend
+        run: mypy . --ignore-missing-imports --no-strict-optional
+        continue-on-error: true   # Type errors are warnings in CI for now
+
+      - name: Run tests with coverage
+        working-directory: backend
+        env:
+          ANTHROPIC_API_KEY: sk-ant-test-placeholder
+          OPENAI_API_KEY: sk-test-placeholder
+          ELEVENLABS_API_KEY: test-placeholder
+          DATABASE_URL: sqlite+aiosqlite:///:memory:
+          ENVIRONMENT: testing
+        run: |
+          pytest tests/ \
+            -v \
+            --tb=short \
+            --cov=. \
+            --cov-report=xml \
+            --cov-report=term-missing \
+            --cov-omit="tests/*,migrations/*,alembic.ini" \
+            -x   # Stop on first failure
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          files: backend/coverage.xml
+          flags: backend
+        continue-on-error: true
+
+
+  # ── Frontend: lint + build ────────────────────────────────────────────────────
+  frontend:
+    name: Frontend build
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Lint
+        working-directory: frontend
+        run: npm run lint
+        continue-on-error: true
+
+      - name: Build (production)
+        working-directory: frontend
+        env:
+          VITE_API_URL: http://localhost:8000
+          VITE_WS_URL: ws://localhost:8000
+        run: npm run build
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist/
+          retention-days: 7
+
+
+  # ── Docker build test ─────────────────────────────────────────────────────────
+  docker:
+    name: Docker build check
+    runs-on: ubuntu-latest
+    needs: [backend, frontend]
+    if: github.ref == 'refs/heads/main'
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build backend image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: docker/Dockerfile.backend
+          push: false
+          tags: vlt-backend:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build frontend image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: docker/Dockerfile.frontend
+          push: false
+          tags: vlt-frontend:ci
+          build-args: |
+            VITE_API_URL=http://localhost:8000
+            VITE_WS_URL=ws://localhost:8000
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+
+  # ── Integration test (docker-compose) ────────────────────────────────────────
+  integration:
+    name: Integration test
+    runs-on: ubuntu-latest
+    needs: docker
+    if: github.ref == 'refs/heads/main'
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create test .env
+        run: |
+          cp .env.example .env
+          sed -i 's/ANTHROPIC_API_KEY=.*/ANTHROPIC_API_KEY=sk-ant-test/' .env
+          sed -i 's/OPENAI_API_KEY=.*/OPENAI_API_KEY=sk-test/' .env
+          sed -i 's/ELEVENLABS_API_KEY=.*/ELEVENLABS_API_KEY=test/' .env
+
+      - name: Start stack
+        run: docker compose up -d --build
+
+      - name: Wait for backend health
+        run: |
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:8000/health; then
+              echo "Backend healthy"
+              exit 0
+            fi
+            echo "Waiting... ($i/30)"
+            sleep 5
+          done
+          echo "Backend never became healthy"
+          docker compose logs backend
+          exit 1
+
+      - name: Run API smoke tests
+        run: |
+          # Health check
+          curl -sf http://localhost:8000/health | grep '"status":"ok"'
+
+          # Create learner
+          LEARNER=$(curl -sf -X POST http://localhost:8000/v1/learners \
+            -H "Content-Type: application/json" \
+            -d '{"name":"CI Test","email":"ci@test.com","native_language":"en","target_language":"es","cefr_level":"A2"}')
+          echo "Learner: $LEARNER"
+          LEARNER_ID=$(echo $LEARNER | python3 -c "import sys,json; print(json.load(sys.stdin)['id'])")
+
+          # Create session
+          SESSION=$(curl -sf -X POST http://localhost:8000/v1/sessions \
+            -H "Content-Type: application/json" \
+            -d "{\"learner_id\":\"$LEARNER_ID\",\"target_language\":\"es\"}")
+          echo "Session: $SESSION"
+
+          echo "All smoke tests passed"
+
+      - name: Tear down
+        if: always()
+        run: docker compose down -v

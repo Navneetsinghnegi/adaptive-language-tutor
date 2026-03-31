@@ -1,0 +1,46 @@
+version: "3.9"
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  Development overrides — extends docker-compose.yml
+#
+#  Usage:
+#    docker compose -f docker-compose.yml -f docker-compose.dev.yml up
+#
+#  Changes vs production:
+#  - Backend: uvicorn --reload watches /app for changes
+#  - Frontend: Vite dev server with HMR on port 5173 (bypasses Nginx)
+#  - Ports exposed directly for debugging
+# ─────────────────────────────────────────────────────────────────────────────
+
+services:
+
+  backend:
+    command: >
+      uvicorn main:app
+      --host 0.0.0.0
+      --port 8000
+      --reload
+      --reload-dir /app
+      --log-level debug
+    environment:
+      DEBUG: "true"
+      LOG_LEVEL: "DEBUG"
+      ENVIRONMENT: "development"
+    volumes:
+      - ./backend:/app  # Writeable mount for hot reload
+      - backend_data:/app/data
+
+  frontend:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.frontend
+      target: builder    # Stop at Node stage — don't build Nginx image
+    command: ["npm", "run", "dev", "--", "--host", "0.0.0.0"]
+    ports:
+      - "5173:5173"
+    environment:
+      VITE_API_URL: "http://localhost:8000"
+      VITE_WS_URL: "ws://localhost:8000"
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules  # Anonymous volume to avoid overwriting node_modules
